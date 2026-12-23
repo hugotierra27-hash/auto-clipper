@@ -13,11 +13,11 @@ COOKIES_PATH = Path("cookies.txt")
 OUTPUT_DIR.mkdir(exist_ok=True)
 TEMP_DIR.mkdir(exist_ok=True)
 
-CLIP_DURATION = 45  # segundos por clip
-NUM_CLIPS = 3       # cuántos clips sacar por vídeo
+CLIP_DURATION = 30  # segundos por clip
+NUM_CLIPS = 6       # cuántos clips sacar por vídeo
 
-# Tu gameplay sin copyright por defecto (para la mitad inferior)
-DEFAULT_GAMEPLAY_URL = "https://www.youtube.com/watch?v=oeT-HdpkHYM"
+# Tu nuevo vídeo de retención visual (mitad inferior)
+DEFAULT_GAMEPLAY_URL = "https://www.youtube.com/watch?v=XBIaqOm0RKQ"
 
 
 def run(cmd):
@@ -48,7 +48,7 @@ def get_highlights_from_heatmap(info):
     sorted_blocks = sorted(heatmap, key=lambda x: x.get("value", 0), reverse=True)
     chosen = []
     for b in sorted_blocks:
-        start = max(0, int(b["start_time"]) - 5)
+        start = max(0, int(b["start_time"]) - 3)
         if all(abs(start - c) > CLIP_DURATION for c in chosen):
             chosen.append(start)
         if len(chosen) >= NUM_CLIPS:
@@ -71,7 +71,6 @@ def download_segment(url, start_sec, duration, out_path, video_only=False):
         "yt-dlp",
         *ytdlp_base_args(),
         "--download-sections", section,
-        "--force-keyframes-at-cuts",
         "-f", fmt,
         "--merge-output-format", "mp4",
         "-o", str(out_path),
@@ -79,32 +78,55 @@ def download_segment(url, start_sec, duration, out_path, video_only=False):
     ])
 
 
-def make_srt(video_path, srt_path, model):
-    result = model.transcribe(str(video_path), fp16=False)
-
-    def srt_time(t):
-        h = int(t // 3600)
-        m = int((t % 3600) // 60)
-        s = int(t % 60)
-        ms = int((t - int(t)) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-    with open(srt_path, "w", encoding="utf-8") as f:
-        for i, seg in enumerate(result["segments"], start=1):
-            f.write(f"{i}\n{srt_time(seg['start'])} --> {srt_time(seg['end'])}\n{seg['text'].strip()}\n\n")
+def ass_time(t):
+    t = max(0.0, t)
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = int(t % 60)
+    cs = int(round((t - int(t)) * 100))
+    if cs == 100:
+        cs = 99
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def render_split_screen(top_path, bottom_path, srt_path, out_path):
-    # Alignment=5 coloca el subtítulo exactamente en el centro vertical y horizontal
-    style = (
-        "FontName=Arial,FontSize=20,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-        "BorderStyle=1,Outline=3,Alignment=5"
-    )
+def make_word_by_word_ass(video_path, ass_path, model):
+    result = model.transcribe(str(video_path), fp16=False, word_timestamps=True)
+
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,110,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,8,3,5,40,40,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+    lines = []
+    for seg in result.get("segments", []):
+        for w in seg.get("words", []):
+            text = w.get("word", "").strip()
+            if not text:
+                continue
+            start = w["start"]
+            end = max(w["end"], start + 0.08)
+            lines.append(
+                f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{text.upper()}"
+            )
+
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(lines) + "\n")
+
+
+def render_split_screen(top_path, bottom_path, ass_path, out_path):
     filter_complex = (
         "[0:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[top];"
         "[1:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[bottom];"
-        f"[top][bottom]vstack=inputs=2,subtitles={srt_path}:force_style='{style}'[v]"
+        f"[top][bottom]vstack=inputs=2,ass={ass_path}[v]"
     )
     run([
         "ffmpeg", "-y",
@@ -122,25 +144,25 @@ def render_split_screen(top_path, bottom_path, srt_path, out_path):
 
 def main():
     if len(sys.argv) < 2:
-        print("Uso: python auto_clip.py <URL_CASEOH> [URL_GAMEPLAY]")
+        print("Uso: python auto_clip.py <URL_PODCAST> [URL_GAMEPLAY]")
         sys.exit(1)
 
-    caseoh_url = sys.argv[1].strip()
+    podcast_url = sys.argv[1].strip()
     gameplay_url = sys.argv[2].strip() if len(sys.argv) >= 3 and sys.argv[2].strip() else DEFAULT_GAMEPLAY_URL
 
-    print(f"Video principal (arriba): {caseoh_url}")
+    print(f"Video principal (arriba): {podcast_url}")
     print(f"Gameplay fondo (abajo):   {gameplay_url}")
 
     try:
-        top_info = get_video_info(caseoh_url)
+        top_info = get_video_info(podcast_url)
         starts = get_highlights_from_heatmap(top_info)
     except Exception as e:
-        print("Error leyendo info de CaseOh:", e)
+        print("Error leyendo info del pódcast:", e)
         starts = []
 
     if not starts:
         print("Sin heatmap disponible; usando puntos fijos de respaldo.")
-        starts = [120, 480, 900][:NUM_CLIPS]
+        starts = [120, 420, 720, 1020, 1320, 1620][:NUM_CLIPS]
 
     try:
         gp_info = get_video_info(gameplay_url)
@@ -150,22 +172,22 @@ def main():
         gp_duration = 600
 
     max_gp_start = max(10, gp_duration - CLIP_DURATION - 10)
-    print("Timestamps de CaseOh (seg):", starts)
+    print("Timestamps del pódcast (seg):", starts)
 
     model = whisper.load_model("tiny")
 
     for idx, start in enumerate(starts, start=1):
         top_path = TEMP_DIR / f"top_{idx}.mp4"
         bottom_path = TEMP_DIR / f"bottom_{idx}.mp4"
-        srt_path = TEMP_DIR / f"clip_{idx}.srt"
+        ass_path = TEMP_DIR / f"clip_{idx}.ass"
         final_path = OUTPUT_DIR / f"clip_{idx}.mp4"
 
         gp_start = random.randint(10, max_gp_start)
 
-        download_segment(caseoh_url, start, CLIP_DURATION, top_path, video_only=False)
+        download_segment(podcast_url, start, CLIP_DURATION, top_path, video_only=False)
         download_segment(gameplay_url, gp_start, CLIP_DURATION, bottom_path, video_only=True)
-        make_srt(top_path, srt_path, model)
-        render_split_screen(top_path, bottom_path, srt_path, final_path)
+        make_word_by_word_ass(top_path, ass_path, model)
+        render_split_screen(top_path, bottom_path, ass_path, final_path)
         print(f"Clip listo: {final_path}")
 
     for f in glob.glob(str(TEMP_DIR / "*")):
