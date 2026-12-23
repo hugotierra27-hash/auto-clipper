@@ -4,45 +4,85 @@ on:
   issues:
     types: [opened]
 
+permissions:
+  contents: write
+
 jobs:
   clip:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: Setup Deno
+      - name: Install Deno
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install system dependencies (FFmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade pip
+          pip install -U yt-dlp openai-whisper torch --extra-index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt || true
 
-      - name: Create cookies file
+      - name: Save YouTube Cookies
         env:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
           if [ -n "$YT_COOKIES" ]; then
-            printf "%s\n" "$YT_COOKIES" > cookies.txt
+            echo "$YT_COOKIES" > cookies.txt
           fi
 
       - name: Run Auto Clipper
         env:
-          VIDEO_URL: ${{ github.event.issue.title }}
-        run: python auto_clip.py "$VIDEO_URL"
+          VIDEO_URL: ${{ github.event.issue.body }}
+        run: |
+          python auto_clip.py "$VIDEO_URL"
 
-      - name: Upload generated clips
+      - name: Upload Clips as Artifact (Backup)
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: clips-${{ github.event.issue.number }}
           path: output/*.mp4
-          retention-days: 7
+
+      - name: Publicar Release y enviar clips a Make (Buffer)
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          TAG_NAME: clips-${{ github.event.issue.number }}
+        run: |
+          if [ -z "$MAKE_WEBHOOK_URL" ]; then
+            echo "MAKE_WEBHOOK_URL no configurado, saltando envío a Buffer."
+            exit 0
+          fi
+
+          gh release create "$TAG_NAME" output/*.mp4 \
+            --title "Clips Issue #${{ github.event.issue.number }}" \
+            --notes "Auto-generated clips"
+
+          REPO="${{ github.repository }}"
+          for file in output/*.mp4; do
+            filename=$(basename "$file")
+            video_url="https://github.com/${REPO}/releases/download/${TAG_NAME}/${filename}"
+            echo "Enviando $video_url a Make..."
+
+            curl -s -X POST "$MAKE_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -d "{
+                \"video_url\": \"${video_url}\",
+                \"caption\": \"Wait for the end 🤯 #podcast #viral #clips #fyp #shorts\"
+              }"
+            sleep 3
+          done
