@@ -25,13 +25,16 @@ def run(cmd):
     subprocess.run(cmd, check=True)
 
 
-def cookie_args():
-    return ["--cookies", str(COOKIES_PATH)] if COOKIES_PATH.exists() else []
+def ytdlp_base_args():
+    args = ["--remote-components", "ejs:github"]
+    if COOKIES_PATH.exists():
+        args.extend(["--cookies", str(COOKIES_PATH)])
+    return args
 
 
 def get_video_info(url):
     res = subprocess.run(
-        ["yt-dlp", *cookie_args(), "-j", "--skip-download", url],
+        ["yt-dlp", *ytdlp_base_args(), "-j", "--skip-download", url],
         capture_output=True, text=True, check=True
     )
     return json.loads(res.stdout)
@@ -63,10 +66,10 @@ def format_ts(seconds):
 def download_segment(url, start_sec, duration, out_path, video_only=False):
     end_sec = start_sec + duration
     section = f"*{format_ts(start_sec)}-{format_ts(end_sec)}"
-    fmt = "bestvideo[height<=1080][ext=mp4]/best[height<=1080]" if video_only else "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+    fmt = "bestvideo[height<=1080][ext=mp4]/best[height<=1080]/best" if video_only else "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
     run([
         "yt-dlp",
-        *cookie_args(),
+        *ytdlp_base_args(),
         "--download-sections", section,
         "--force-keyframes-at-cuts",
         "-f", fmt,
