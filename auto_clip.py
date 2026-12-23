@@ -9,6 +9,7 @@ import whisper
 
 OUTPUT_DIR = Path("output")
 TEMP_DIR = Path("temp")
+COOKIES_PATH = Path("cookies.txt")
 OUTPUT_DIR.mkdir(exist_ok=True)
 TEMP_DIR.mkdir(exist_ok=True)
 
@@ -24,9 +25,13 @@ def run(cmd):
     subprocess.run(cmd, check=True)
 
 
+def cookie_args():
+    return ["--cookies", str(COOKIES_PATH)] if COOKIES_PATH.exists() else []
+
+
 def get_video_info(url):
     res = subprocess.run(
-        ["yt-dlp", "-j", "--skip-download", url],
+        ["yt-dlp", *cookie_args(), "-j", "--skip-download", url],
         capture_output=True, text=True, check=True
     )
     return json.loads(res.stdout)
@@ -61,6 +66,7 @@ def download_segment(url, start_sec, duration, out_path, video_only=False):
     fmt = "bestvideo[height<=1080][ext=mp4]/best[height<=1080]" if video_only else "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
     run([
         "yt-dlp",
+        *cookie_args(),
         "--download-sections", section,
         "--force-keyframes-at-cuts",
         "-f", fmt,
