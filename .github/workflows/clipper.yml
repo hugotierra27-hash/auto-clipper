@@ -45,7 +45,7 @@ jobs:
 
       - name: Run Auto Clipper
         env:
-          VIDEO_URL: ${{ github.event.issue.body }}
+          VIDEO_URL: ${{ github.event.issue.body != '' && github.event.issue.body || github.event.issue.title }}
         run: |
           python auto_clip.py "$VIDEO_URL"
 
