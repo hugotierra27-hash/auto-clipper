@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import glob
+import random
 import subprocess
 from pathlib import Path
 import whisper
@@ -14,36 +15,37 @@ TEMP_DIR.mkdir(exist_ok=True)
 CLIP_DURATION = 45  # segundos por clip
 NUM_CLIPS = 3       # cuántos clips sacar por vídeo
 
+# Tu gameplay sin copyright por defecto (para la mitad inferior)
+DEFAULT_GAMEPLAY_URL = "https://www.youtube.com/watch?v=oeT-HdpkHYM"
+
 
 def run(cmd):
     print(">", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
 
-def get_highlights_from_heatmap(url):
-    """Intenta leer el heatmap ('Most Replayed') de YouTube sin descargar el vídeo."""
-    try:
-        res = subprocess.run(
-            ["yt-dlp", "-j", "--skip-download", url],
-            capture_output=True, text=True, check=True
-        )
-        info = json.loads(res.stdout)
-        heatmap = info.get("heatmap") or []
-        if not heatmap:
-            return []
+def get_video_info(url):
+    res = subprocess.run(
+        ["yt-dlp", "-j", "--skip-download", url],
+        capture_output=True, text=True, check=True
+    )
+    return json.loads(res.stdout)
 
-        sorted_blocks = sorted(heatmap, key=lambda x: x.get("value", 0), reverse=True)
-        chosen = []
-        for b in sorted_blocks:
-            start = max(0, int(b["start_time"]) - 5)
-            if all(abs(start - c) > CLIP_DURATION for c in chosen):
-                chosen.append(start)
-            if len(chosen) >= NUM_CLIPS:
-                break
-        return sorted(chosen)
-    except Exception as e:
-        print("No se pudo leer heatmap:", e)
+
+def get_highlights_from_heatmap(info):
+    heatmap = info.get("heatmap") or []
+    if not heatmap:
         return []
+
+    sorted_blocks = sorted(heatmap, key=lambda x: x.get("value", 0), reverse=True)
+    chosen = []
+    for b in sorted_blocks:
+        start = max(0, int(b["start_time"]) - 5)
+        if all(abs(start - c) > CLIP_DURATION for c in chosen):
+            chosen.append(start)
+        if len(chosen) >= NUM_CLIPS:
+            break
+    return sorted(chosen)
 
 
 def format_ts(seconds):
@@ -53,22 +55,23 @@ def format_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def download_segment(url, start_sec, duration, out_path):
+def download_segment(url, start_sec, duration, out_path, video_only=False):
     end_sec = start_sec + duration
     section = f"*{format_ts(start_sec)}-{format_ts(end_sec)}"
+    fmt = "bestvideo[height<=1080][ext=mp4]/best[height<=1080]" if video_only else "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
     run([
         "yt-dlp",
         "--download-sections", section,
         "--force-keyframes-at-cuts",
-        "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+        "-f", fmt,
         "--merge-output-format", "mp4",
         "-o", str(out_path),
         url
     ])
 
 
-def make_srt(audio_or_video_path, srt_path, model):
-    result = model.transcribe(str(audio_or_video_path), fp16=False)
+def make_srt(video_path, srt_path, model):
+    result = model.transcribe(str(video_path), fp16=False)
 
     def srt_time(t):
         h = int(t // 3600)
@@ -82,43 +85,78 @@ def make_srt(audio_or_video_path, srt_path, model):
             f.write(f"{i}\n{srt_time(seg['start'])} --> {srt_time(seg['end'])}\n{seg['text'].strip()}\n\n")
 
 
-def render_vertical(in_path, srt_path, out_path):
-    style = "FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=120"
-    vf = f"scale=-1:1920,crop=1080:1920,subtitles={srt_path}:force_style='{style}'"
+def render_split_screen(top_path, bottom_path, srt_path, out_path):
+    # Alignment=5 coloca el subtítulo exactamente en el centro vertical y horizontal
+    style = (
+        "FontName=Arial,FontSize=20,Bold=1,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        "BorderStyle=1,Outline=3,Alignment=5"
+    )
+    filter_complex = (
+        "[0:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[top];"
+        "[1:v]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[bottom];"
+        f"[top][bottom]vstack=inputs=2,subtitles={srt_path}:force_style='{style}'[v]"
+    )
     run([
         "ffmpeg", "-y",
-        "-i", str(in_path),
-        "-vf", vf,
+        "-i", str(top_path),
+        "-i", str(bottom_path),
+        "-filter_complex", filter_complex,
+        "-map", "[v]",
+        "-map", "0:a?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "128k",
+        "-shortest",
         str(out_path)
     ])
 
 
 def main():
     if len(sys.argv) < 2:
-        print("Uso: python auto_clip.py <URL>")
+        print("Uso: python auto_clip.py <URL_CASEOH> [URL_GAMEPLAY]")
         sys.exit(1)
 
-    url = sys.argv[1].strip()
-    print(f"Procesando: {url}")
+    caseoh_url = sys.argv[1].strip()
+    gameplay_url = sys.argv[2].strip() if len(sys.argv) >= 3 and sys.argv[2].strip() else DEFAULT_GAMEPLAY_URL
 
-    starts = get_highlights_from_heatmap(url)
+    print(f"Video principal (arriba): {caseoh_url}")
+    print(f"Gameplay fondo (abajo):   {gameplay_url}")
+
+    try:
+        top_info = get_video_info(caseoh_url)
+        starts = get_highlights_from_heatmap(top_info)
+    except Exception as e:
+        print("Error leyendo info de CaseOh:", e)
+        starts = []
+
     if not starts:
         print("Sin heatmap disponible; usando puntos fijos de respaldo.")
         starts = [120, 480, 900][:NUM_CLIPS]
 
-    print("Timestamps seleccionados (seg):", starts)
+    try:
+        gp_info = get_video_info(gameplay_url)
+        gp_duration = int(gp_info.get("duration") or 600)
+    except Exception as e:
+        print("Error leyendo duración del gameplay:", e)
+        gp_duration = 600
+
+    max_gp_start = max(10, gp_duration - CLIP_DURATION - 10)
+    print("Timestamps de CaseOh (seg):", starts)
+
     model = whisper.load_model("tiny")
 
     for idx, start in enumerate(starts, start=1):
-        raw_path = TEMP_DIR / f"raw_{idx}.mp4"
+        top_path = TEMP_DIR / f"top_{idx}.mp4"
+        bottom_path = TEMP_DIR / f"bottom_{idx}.mp4"
         srt_path = TEMP_DIR / f"clip_{idx}.srt"
         final_path = OUTPUT_DIR / f"clip_{idx}.mp4"
 
-        download_segment(url, start, CLIP_DURATION, raw_path)
-        make_srt(raw_path, srt_path, model)
-        render_vertical(raw_path, srt_path, final_path)
+        gp_start = random.randint(10, max_gp_start)
+
+        download_segment(caseoh_url, start, CLIP_DURATION, top_path, video_only=False)
+        download_segment(gameplay_url, gp_start, CLIP_DURATION, bottom_path, video_only=True)
+        make_srt(top_path, srt_path, model)
+        render_split_screen(top_path, bottom_path, srt_path, final_path)
         print(f"Clip listo: {final_path}")
 
     for f in glob.glob(str(TEMP_DIR / "*")):
